@@ -30,6 +30,8 @@ public static class Updater
 		public string Name { get; set; }
 
 		public string Browser_download_url { get; set; }
+
+		public long Size { get; set; }
 	}
 
 	public enum CheckUpdatesMode
@@ -74,6 +76,10 @@ public static class Updater
 		CurrentVersion = entryAssembly?.GetName().Version.ToString(3);
 		CurrentFileLocation = entryAssembly?.Location;
 		SelfFileName = Path.GetFileName(CurrentFileLocation);
+		if (!string.IsNullOrEmpty(CurrentFileLocation))
+		{
+			DeleteFile(CurrentFileLocation + ".old");
+		}
 		ServicePointManager.Expect100Continue = false;
 		ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
 		ServicePointManager.ServerCertificateValidationCallback = (RemoteCertificateValidationCallback)Delegate.Combine(ServicePointManager.ServerCertificateValidationCallback, (RemoteCertificateValidationCallback)((object _, X509Certificate _, X509Chain _, SslPolicyErrors _) => true));
@@ -191,7 +197,7 @@ public static class Updater
 		{
 			if (mode == CheckUpdatesMode.AllMessages)
 			{
-				Updater.OnMessage?.Invoke("Your version is: " + CurrentVersion + "\nLatest released version is: " + tag_name + "\nNo assets found to update.", arg2: false);
+				Updater.OnMessage?.Invoke("Your version: " + CurrentVersion + "\nLatest release: " + tag_name + "\nNo assets found to update.", arg2: false);
 			}
 			return true;
 		}
@@ -199,7 +205,7 @@ public static class Updater
 		{
 			if (mode == CheckUpdatesMode.AllMessages)
 			{
-				Updater.OnMessage?.Invoke("Your version: " + CurrentVersion + "\nLast release: " + tag_name + "\nNo need to update.", arg2: false);
+				Updater.OnMessage?.Invoke("Your version: " + CurrentVersion + "\nLatest release: " + tag_name + "\nNo need to update.", arg2: false);
 			}
 			return true;
 		}
@@ -207,30 +213,71 @@ public static class Updater
 		{
 			if (Updater.OnQuestion == null)
 			{
-				Updater.OnMessage?.Invoke("New version found: " + tag_name + ", app will be updated after close.", arg2: false);
+				Updater.OnMessage?.Invoke("A new version (" + tag_name + ") was found. The application will be updated when it closes.", arg2: false);
 			}
-			else if (!Updater.OnQuestion("Your version: " + CurrentVersion + "\nLast release: " + tag_name + "\nDownload this update?"))
+			else if (!Updater.OnQuestion("Your version: " + CurrentVersion + "\nLatest release: " + tag_name + "\nDownload this update?"))
 			{
 				return true;
 			}
 		}
+		string text2 = CurrentFileLocation + ".new";
+		string text3 = CurrentFileLocation + ".old";
+		bool flag = false;
 		try
 		{
-			string text2 = Path.GetTempPath() + SelfFileName;
+			DeleteFile(text2);
 			using (WebClient webClient = new WebClient())
 			{
 				webClient.DownloadFile(text, text2);
 			}
-			RestartApp(3, text2);
+			long length = new FileInfo(text2).Length;
+			if (asset.Size > 0 && length != asset.Size)
+			{
+				throw new Exception($"Downloaded file size ({length}) does not match the expected size ({asset.Size}).");
+			}
+			DeleteFile(text3);
+			File.Move(CurrentFileLocation, text3);
+			flag = true;
+			File.Move(text2, CurrentFileLocation);
+			RestartApp(3);
 			return true;
 		}
 		catch (Exception ex)
 		{
+			if (flag)
+			{
+				try
+				{
+					if (File.Exists(CurrentFileLocation))
+					{
+						File.Delete(CurrentFileLocation);
+					}
+					File.Move(text3, CurrentFileLocation);
+				}
+				catch
+				{
+				}
+			}
+			DeleteFile(text2);
 			if (mode == CheckUpdatesMode.AllMessages)
 			{
-				Updater.OnMessage?.Invoke("Error downloading new version\n" + ex.Message, arg2: true);
+				Updater.OnMessage?.Invoke("Error updating to the new version.\n" + ex.Message, arg2: true);
 			}
 			return false;
+		}
+	}
+
+	private static void DeleteFile(string path)
+	{
+		try
+		{
+			if (File.Exists(path))
+			{
+				File.Delete(path);
+			}
+		}
+		catch
+		{
 		}
 	}
 
@@ -253,7 +300,7 @@ public static class Updater
 			}
 			streamWriter.WriteLine("TASKKILL /F /PID \"{0}\" > NUL", id);
 			streamWriter.WriteLine("TASKKILL /IM \"{0}\" > NUL", SelfFileName);
-			if (!string.IsNullOrEmpty(replaceWithFile))
+			if (!string.IsNullOrEmpty(replaceWithFile) && !string.Equals(replaceWithFile, CurrentFileLocation, StringComparison.OrdinalIgnoreCase))
 			{
 				streamWriter.WriteLine("MOVE \"{0}\" \"{1}\"", replaceWithFile, CurrentFileLocation);
 			}

@@ -227,6 +227,10 @@ jobs:
         if: ${{ needs.sync.result == 'failure' || needs.build.result == 'failure' }}
         run: |
           set -euo pipefail
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" != "true" ]; then
+            echo "Issues are disabled on $GITHUB_REPOSITORY, skipping."
+            exit 0
+          fi
           gh label create "$LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 \
             --description "Hourly upstream sync/build of the fork is broken" --force
           OPEN="$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$LABEL" --state open --json number --jq '.[0].number // empty')"
@@ -244,6 +248,10 @@ jobs:
         if: ${{ needs.sync.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
         run: |
           set -euo pipefail
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" != "true" ]; then
+            echo "Issues are disabled on $GITHUB_REPOSITORY, skipping."
+            exit 0
+          fi
           for number in $(gh issue list --repo "$GITHUB_REPOSITORY" --label "$LABEL" --state open --json number --jq '.[].number'); do
             gh issue close "$number" --repo "$GITHUB_REPOSITORY" \
               --comment "Green again: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

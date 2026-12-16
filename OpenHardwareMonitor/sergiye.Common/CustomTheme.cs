@@ -57,10 +57,20 @@ public class CustomTheme : Theme
 
 	public static IEnumerable<Theme> GetAllThemes(string themesFolder = "themes", string resourcesPath = null)
 	{
-		yield return new LightTheme();
-		yield return new DarkTheme();
+		Type[] types = typeof(Theme).Assembly.GetTypes();
+		foreach (Type type in types)
+		{
+			if (!(type == typeof(Theme)) && typeof(Theme).IsAssignableFrom(type))
+			{
+				Theme theme = (Theme)(type.GetConstructor(Array.Empty<Type>())?.Invoke(Array.Empty<object>()));
+				if (theme != null)
+				{
+					yield return theme;
+				}
+			}
+		}
 		Assembly assembly = Assembly.GetEntryAssembly();
-		if (!string.IsNullOrEmpty(resourcesPath))
+		if (assembly != null && !string.IsNullOrEmpty(resourcesPath))
 		{
 			foreach (string item in from n in assembly.GetManifestResourceNames()
 				where n.StartsWith(resourcesPath) && n.EndsWith(".json")
@@ -76,16 +86,16 @@ public class CustomTheme : Theme
 					}
 					catch (Exception)
 					{
-						goto end_IL_013d;
+						goto end_IL_01d0;
 					}
 					yield return new CustomTheme(themeDto.DisplayName, themeDto);
-					goto end_IL_0124;
-					end_IL_013d:;
+					goto end_IL_01b7;
+					end_IL_01d0:;
 				}
-				end_IL_0124:;
+				end_IL_01b7:;
 			}
 		}
-		DirectoryInfo directoryInfo = new DirectoryInfo(Path.Combine(Path.GetDirectoryName(Updater.CurrentFileLocation), themesFolder));
+		DirectoryInfo directoryInfo = new DirectoryInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, themesFolder));
 		if (!directoryInfo.Exists)
 		{
 			yield break;
@@ -118,12 +128,14 @@ public class CustomTheme : Theme
 		Theme.OnCurrentChanged = (Action)Delegate.Remove(Theme.OnCurrentChanged, onThemeChanged);
 		onThemeChanged?.Invoke();
 		Theme.OnCurrentChanged = (Action)Delegate.Combine(Theme.OnCurrentChanged, onThemeChanged);
+		int num = 0;
 		if (Theme.SupportsAutoThemeSwitching())
 		{
 			T val = getMenuItem("Auto", null, delegate
 			{
 				Theme.SetAutoTheme();
 			});
+			num++;
 			if (string.IsNullOrEmpty(initThemeId) || initThemeId == "auto")
 			{
 				currentMenuItem = val;
@@ -132,26 +144,47 @@ public class CustomTheme : Theme
 		List<Theme> source = (from t in GetAllThemes(themesFolder, resourcesPath)
 			orderby !t.WindowTitleBarFallbackToImmersiveDarkMode, t is CustomTheme, t.DisplayName
 			select t).ToList();
-		getMenuItem("-", null, null);
-		List<Theme> list = source.Where((Theme t) => !t.WindowTitleBarFallbackToImmersiveDarkMode).ToList();
+		foreach (Theme theme in source.Where((Theme t) => t.IsFixedTheme))
+		{
+			T val2 = getMenuItem(theme.DisplayName, theme, delegate
+			{
+				Theme.Current = theme;
+			});
+			num++;
+			if (initThemeId == theme.Id)
+			{
+				currentMenuItem = val2;
+			}
+		}
+		if (num > 0)
+		{
+			getMenuItem("-", null, null);
+		}
+		List<Theme> list = (from t in source
+			where !t.IsFixedTheme
+			where !t.WindowTitleBarFallbackToImmersiveDarkMode
+			select t).ToList();
 		AddThemeMenuItems(list);
 		if (list.Count > 0)
 		{
 			getMenuItem("-", null, null);
 		}
-		AddThemeMenuItems(source.Where((Theme t) => t.WindowTitleBarFallbackToImmersiveDarkMode));
+		AddThemeMenuItems(from t in source
+			where !t.IsFixedTheme
+			where t.WindowTitleBarFallbackToImmersiveDarkMode
+			select t);
 		return currentMenuItem;
 		void AddThemeMenuItems(IEnumerable<Theme> themes)
 		{
-			foreach (Theme theme in themes)
+			foreach (Theme theme2 in themes)
 			{
-				T val2 = getMenuItem(theme.DisplayName, theme, delegate
+				T val3 = getMenuItem(theme2.DisplayName, theme2, delegate
 				{
-					Theme.Current = theme;
+					Theme.Current = theme2;
 				});
-				if (initThemeId == theme.Id)
+				if (initThemeId == theme2.Id)
 				{
-					currentMenuItem = val2;
+					currentMenuItem = val3;
 				}
 			}
 		}

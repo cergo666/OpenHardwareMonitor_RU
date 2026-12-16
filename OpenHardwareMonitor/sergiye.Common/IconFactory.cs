@@ -173,13 +173,17 @@ public class IconFactory : IDisposable
 		}
 	}
 
-	private readonly Bitmap bitmap;
+	private readonly float systemScale;
 
-	private readonly Graphics graphics;
+	private float scale;
 
-	private readonly Font font;
+	private Bitmap bitmap;
 
-	private readonly Font smallFont;
+	private Graphics graphics;
+
+	private Font font;
+
+	private Font smallFont;
 
 	private Color color;
 
@@ -216,6 +220,9 @@ public class IconFactory : IDisposable
 	[DllImport("user32", SetLastError = true)]
 	public static extern bool DestroyIcon(IntPtr handle);
 
+	[DllImport("user32.dll")]
+	private static extern uint GetDpiForWindow(IntPtr hwnd);
+
 	public IconFactory(Color? color = null)
 	{
 		if (color.HasValue)
@@ -231,41 +238,75 @@ public class IconFactory : IDisposable
 		{
 			horizontalResolution = bitmap.HorizontalResolution;
 		}
-		float num = horizontalResolution / 96f;
-		int num2 = Math.Max(16, (int)Math.Round(16f * num));
-		int height = Math.Max(16, (int)Math.Round(16f * num));
-		string familyName = (IsFontInstalled("Arial", 15f) ? "Arial" : (IsFontInstalled("Segoe UI", 15f) ? "Segoe UI" : SystemFonts.MessageBoxFont.Name));
-		float emSize;
-		float emSize2;
-		switch (num2)
+		systemScale = horizontalResolution / 96f;
+		UpdateScale();
+	}
+
+	private float GetCurrentScale()
+	{
+		if (OSHelper.IsUnix)
 		{
-		case 16:
-			emSize = 10f;
-			emSize2 = 8f;
-			break;
-		case 20:
-			emSize = 11f;
-			emSize2 = 8f;
-			break;
-		case 28:
-			emSize = 12f;
-			emSize2 = 9f;
-			break;
-		default:
-			emSize = 8f * num;
-			emSize2 = 6f * num;
-			break;
+			return systemScale;
 		}
-		font = new Font(familyName, emSize);
-		smallFont = new Font(familyName, emSize2);
-		this.bitmap = new Bitmap(num2, height, PixelFormat.Format32bppArgb);
-		graphics = Graphics.FromImage(this.bitmap);
-		if (OSHelper.IsWindows7OrLower)
+		try
 		{
-			graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-			graphics.SmoothingMode = SmoothingMode.AntiAlias;
-			graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-			graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+			IntPtr intPtr = WinApiHelper.FindWindow("Shell_TrayWnd", null);
+			uint num = ((!(intPtr == IntPtr.Zero)) ? GetDpiForWindow(intPtr) : 0u);
+			return (num != 0) ? ((float)num / 96f) : systemScale;
+		}
+		catch (EntryPointNotFoundException)
+		{
+			return systemScale;
+		}
+	}
+
+	private void UpdateScale()
+	{
+		float currentScale = GetCurrentScale();
+		if (bitmap == null || currentScale != scale)
+		{
+			scale = currentScale;
+			graphics?.Dispose();
+			bitmap?.Dispose();
+			font?.Dispose();
+			smallFont?.Dispose();
+			int num = Math.Max(16, (int)Math.Round(16f * scale));
+			int height = Math.Max(16, (int)Math.Round(16f * scale));
+			string familyName = (IsFontInstalled("Arial", 15f) ? "Arial" : (IsFontInstalled("Segoe UI", 15f) ? "Segoe UI" : SystemFonts.MessageBoxFont.Name));
+			float num2;
+			float num3;
+			switch (num)
+			{
+			case 16:
+				num2 = 10f;
+				num3 = 8f;
+				break;
+			case 20:
+				num2 = 11f;
+				num3 = 8f;
+				break;
+			case 28:
+				num2 = 12f;
+				num3 = 9f;
+				break;
+			default:
+				num2 = 8f * scale;
+				num3 = 6f * scale;
+				break;
+			}
+			num2 *= scale / systemScale;
+			num3 *= scale / systemScale;
+			font = new Font(familyName, num2);
+			smallFont = new Font(familyName, num3);
+			bitmap = new Bitmap(num, height, PixelFormat.Format32bppArgb);
+			graphics = Graphics.FromImage(bitmap);
+			if (OSHelper.IsWindows7OrLower)
+			{
+				graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+				graphics.SmoothingMode = SmoothingMode.AntiAlias;
+				graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+				graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+			}
 		}
 	}
 
@@ -307,6 +348,7 @@ public class IconFactory : IDisposable
 
 	public Icon CreatePercentageIcon(float value)
 	{
+		UpdateScale();
 		try
 		{
 			graphics.Clear(Color.Transparent);
@@ -329,6 +371,7 @@ public class IconFactory : IDisposable
 
 	public Icon CreatePercentagePieIcon(byte value)
 	{
+		UpdateScale();
 		try
 		{
 			graphics.Clear(Color.Transparent);
@@ -352,6 +395,7 @@ public class IconFactory : IDisposable
 
 	public Icon CreateTransparentIcon(string text)
 	{
+		UpdateScale();
 		Color color = Color.Transparent;
 		try
 		{

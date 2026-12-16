@@ -11,6 +11,8 @@ public static class OSHelper
     public static bool IsWindows7OrLower { get; }
     public static bool IsWindows8OrGreater { get; }
     public static bool IsWindows11OrGreater { get; }
+    public static bool IsWin10_1809_OrGreater { get; }
+    public static bool IsWin10_20H1_OrGreater { get; }
     public static bool IsMetricSystemUsed => RegionInfo.CurrentRegion.IsMetric;
 
     static OSHelper()
@@ -22,6 +24,8 @@ public static class OSHelper
         IsWindows7OrLower = !IsUnix && version.Major + version.Minor / 10.0 <= 6.1;
         IsWindows8OrGreater = !IsUnix && ((version.Major == 6 && version.Minor >= 2) || version.Major > 6);
         IsWindows11OrGreater = !IsUnix && version.Major >= 10 && version.Build >= 22000;
+        IsWin10_1809_OrGreater = !IsUnix && version.Major >= 10 && version.Build >= 17763;
+        IsWin10_20H1_OrGreater = !IsUnix && version.Major >= 10 && version.Build >= 19041;
     }
 
     public static bool IsCompatible(bool checkRedist, out string errorMessage, out Action fixAction, bool checkArchitecture = true)

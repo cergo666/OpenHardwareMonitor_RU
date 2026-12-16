@@ -11,6 +11,8 @@ public class StartupManager
 {
 	private readonly TaskSchedulerClass scheduler;
 
+	private readonly string arguments;
+
 	private bool startup;
 
 	private const string REGISTRY_RUN = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -35,7 +37,6 @@ public class StartupManager
 			}
 			if (scheduler != null)
 			{
-				DeleteRegistryRun();
 				if (value)
 				{
 					CreateSchedulerTask();
@@ -44,6 +45,7 @@ public class StartupManager
 				{
 					DeleteSchedulerTask();
 				}
+				DeleteRegistryRun();
 				startup = value;
 			}
 			else
@@ -61,8 +63,9 @@ public class StartupManager
 		}
 	}
 
-	public StartupManager()
+	public StartupManager(string arguments = null)
 	{
+		this.arguments = (string.IsNullOrEmpty(arguments) ? null : arguments);
 		if (OSHelper.IsUnix)
 		{
 			scheduler = null;
@@ -92,7 +95,7 @@ public class StartupManager
 					{
 					}
 					IRegisteredTask task = scheduler.GetFolder("\\" + Updater.ApplicationTitle).GetTask(GetTaskNameByUser());
-					startup = task != null && task.Definition.Triggers.Count > 0 && task.Definition.Triggers[1].Type == TASK_TRIGGER_TYPE2.TASK_TRIGGER_LOGON && task.Definition.Actions.Count > 0 && task.Definition.Actions[1].Type == TASK_ACTION_TYPE.TASK_ACTION_EXEC && task.Definition.Actions[1] is IExecAction execAction && execAction.Path == Updater.CurrentFileLocation;
+					startup = task != null && task.Definition.Triggers.Count > 0 && task.Definition.Triggers[1].Type == TASK_TRIGGER_TYPE2.TASK_TRIGGER_LOGON && task.Definition.Actions.Count > 0 && task.Definition.Actions[1].Type == TASK_ACTION_TYPE.TASK_ACTION_EXEC && task.Definition.Actions[1] is IExecAction execAction && execAction.Path == Updater.CurrentFileLocation && (string.IsNullOrEmpty(execAction.Arguments) ? null : execAction.Arguments) == this.arguments;
 				}
 				catch (IOException)
 				{
@@ -126,7 +129,7 @@ public class StartupManager
 					string text = (string)registryKey?.GetValue(Updater.ApplicationName);
 					if (text != null)
 					{
-						startup = text == Updater.CurrentFileLocation;
+						startup = text == GetRegistryRunValue();
 					}
 				}
 				IsAvailable = true;
@@ -152,9 +155,13 @@ public class StartupManager
 		ILogonTrigger obj = (ILogonTrigger)taskDefinition.Triggers.Create(TASK_TRIGGER_TYPE2.TASK_TRIGGER_LOGON);
 		obj.UserId = WindowsIdentity.GetCurrent().Name;
 		obj.Delay = "PT5S";
-		IExecAction obj2 = (IExecAction)taskDefinition.Actions.Create(TASK_ACTION_TYPE.TASK_ACTION_EXEC);
-		obj2.Path = Updater.CurrentFileLocation;
-		obj2.WorkingDirectory = Path.GetDirectoryName(Updater.CurrentFileLocation);
+		IExecAction execAction = (IExecAction)taskDefinition.Actions.Create(TASK_ACTION_TYPE.TASK_ACTION_EXEC);
+		execAction.Path = Updater.CurrentFileLocation;
+		execAction.WorkingDirectory = Path.GetDirectoryName(Updater.CurrentFileLocation);
+		if (arguments != null)
+		{
+			execAction.Arguments = arguments;
+		}
 		ITaskFolder folder = scheduler.GetFolder("\\");
 		ITaskFolder taskFolder;
 		try
@@ -195,7 +202,16 @@ public class StartupManager
 	private void CreateRegistryRun()
 	{
 		using RegistryKey registryKey = Registry.CurrentUser.CreateSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Run", writable: true);
-		registryKey?.SetValue(Updater.ApplicationName, Updater.CurrentFileLocation);
+		registryKey?.SetValue(Updater.ApplicationName, GetRegistryRunValue());
+	}
+
+	private string GetRegistryRunValue()
+	{
+		if (arguments != null)
+		{
+			return "\"" + Updater.CurrentFileLocation + "\" " + arguments;
+		}
+		return Updater.CurrentFileLocation;
 	}
 
 	private void DeleteRegistryRun()

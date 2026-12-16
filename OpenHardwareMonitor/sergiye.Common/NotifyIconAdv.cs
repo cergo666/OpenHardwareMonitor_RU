@@ -253,7 +253,7 @@ public class NotifyIconAdv : IDisposable
 				}
 				else
 				{
-					ContextMenuStrip?.GetType().InvokeMember("ShowInTaskbar", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.InvokeMethod, null, ContextMenuStrip, new object[2] { point.X, point.Y });
+					ContextMenuStrip?.Show(new Point(point.X, point.Y));
 				}
 			}
 		}

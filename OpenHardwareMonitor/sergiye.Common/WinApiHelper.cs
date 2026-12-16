@@ -865,7 +865,7 @@ public static class WinApiHelper
 		data.cbSize = Marshal.SizeOf(data);
 		if (SHAppBarMessage(5, ref data) == IntPtr.Zero)
 		{
-			throw new Win32Exception("Please re-install Windows");
+			throw new Win32Exception("Failed to retrieve the taskbar position.");
 		}
 		return new Rectangle(data.rc.left, data.rc.top, data.rc.right - data.rc.left, data.rc.bottom - data.rc.top);
 	}

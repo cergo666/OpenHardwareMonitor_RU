@@ -132,7 +132,7 @@ public class PersistentSettings : ISettings
 		}
 		catch (IOException)
 		{
-			MessageBox.Show("The path '" + configFilePath + "' is not writeable. The current settings could not be saved.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Hand);
+			MessageBox.Show("The path '" + configFilePath + "' is not writable. The current settings could not be saved.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Hand);
 		}
 	}
 

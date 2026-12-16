@@ -1,6 +1,8 @@
 using System;
+using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using System.Windows.Forms.VisualStyles;
@@ -22,11 +24,19 @@ public abstract class Theme
 
 	public static Func<Control, Theme, bool> OnApplyToControl;
 
+	public static Func<Control, Theme, bool> OnBeforeApplyToControl;
+
+	public static Action<Control, Theme> OnAfterApplyToControl;
+
+	private static readonly ConditionalWeakTable<Control, Action> Originals = new ConditionalWeakTable<Control, Action>();
+
 	private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
 
 	private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
 
 	private const int DWMWA_BORDER_COLOR = 34;
+
+	private const int DWMWA_COLOR_DEFAULT = -1;
 
 	private const int DWMWA_CAPTION_COLOR = 35;
 
@@ -48,13 +58,14 @@ public abstract class Theme
 		set
 		{
 			current = value;
+			SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
+			IsAutoThemeEnabled = false;
+			UpdateDrawResources();
 			foreach (Form openForm in Application.OpenForms)
 			{
 				current.Apply(openForm);
 			}
-			SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
-			IsAutoThemeEnabled = false;
-			CurrentColorsChanged();
+			OnCurrentChanged?.Invoke();
 		}
 	}
 
@@ -64,15 +75,21 @@ public abstract class Theme
 
 	public static bool IsThemedRadioButtonEnabled { get; set; } = true;
 
+	public static bool RefreshTitleBarByVisibility { get; set; } = true;
+
+	public bool IsDark => WindowTitleBarFallbackToImmersiveDarkMode;
+
+	public virtual bool IsFixedTheme => false;
+
 	public static bool AppsUseLightTheme
 	{
 		get
 		{
-			if (!(Registry.GetValue("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", null) is int num))
+			if (Registry.GetValue("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme", null) is int num)
 			{
-				return true;
+				return num > 0;
 			}
-			return num > 0;
+			return true;
 		}
 	}
 
@@ -104,6 +121,8 @@ public abstract class Theme
 
 	public virtual bool WindowTitleBarFallbackToImmersiveDarkMode { get; protected set; }
 
+	public virtual bool StylesControls => true;
+
 	internal static Brush BackgroundBrush { get; private set; }
 
 	internal static Brush ForegroundBrush { get; private set; }
@@ -117,6 +136,73 @@ public abstract class Theme
 	internal static Pen ForegroundPen { get; private set; }
 
 	internal static Pen LinePen { get; private set; }
+
+	private static void FindNamedTheme(string id, string resourcesPath, ref Theme theme)
+	{
+		foreach (Theme allTheme in CustomTheme.GetAllThemes("themes", resourcesPath))
+		{
+			if (allTheme.Id == id)
+			{
+				theme = allTheme;
+				break;
+			}
+		}
+	}
+
+	private static void CreateMenuRenderer(ref ToolStripRenderer renderer)
+	{
+		renderer = new ThemedProfessionalRenderer();
+	}
+
+	private static void ShowMenuItemsAsCheckboxes()
+	{
+		ToolStripRadioButtonMenuItem.DisplayAsCheckboxes = true;
+	}
+
+	[DllImport("user32.dll")]
+	private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+	public static int DpiOf(Control control)
+	{
+		if (control != null && control.IsHandleCreated)
+		{
+			try
+			{
+				int dpiForWindow = (int)GetDpiForWindow(control.Handle);
+				if (dpiForWindow > 0)
+				{
+					return dpiForWindow;
+				}
+			}
+			catch (EntryPointNotFoundException)
+			{
+			}
+		}
+		return control?.DeviceDpi ?? 96;
+	}
+
+	internal static Theme FindTheme(string id, string resourcesPath)
+	{
+		Theme theme = null;
+		FindNamedTheme(id, resourcesPath, ref theme);
+		return theme;
+	}
+
+	internal static ToolStripRenderer MenuRenderer()
+	{
+		ToolStripRenderer renderer = null;
+		CreateMenuRenderer(ref renderer);
+		return renderer;
+	}
+
+	internal static void AttachBorder(Control control)
+	{
+	}
+
+	internal static void UseCheckboxMenuItems()
+	{
+		ShowMenuItemsAsCheckboxes();
+	}
 
 	public static bool SupportsAutoThemeSwitching()
 	{
@@ -173,56 +259,290 @@ public abstract class Theme
 
 	public void Apply(Form form)
 	{
-		if (IsWindows10OrGreater(22000))
+		if (form.IsHandleCreated)
 		{
-			int attrValue = ColorTranslator.ToWin32(BackgroundColor);
-			DwmSetWindowAttribute(form.Handle, 35, ref attrValue, 4);
-			attrValue = ColorTranslator.ToWin32(ForegroundColor);
-			DwmSetWindowAttribute(form.Handle, 36, ref attrValue, 4);
+			ApplyWindowFrame(form);
 		}
-		else if (IsWindows10OrGreater(17763))
+		else
 		{
-			int attr = 19;
-			if (IsWindows10OrGreater(18985))
-			{
-				attr = 20;
-			}
-			int attrValue2 = (WindowTitleBarFallbackToImmersiveDarkMode ? 1 : 0);
-			DwmSetWindowAttribute(form.Handle, attr, ref attrValue2, 4);
+			form.HandleCreated -= Form_HandleCreated;
+			form.HandleCreated += Form_HandleCreated;
 		}
-		form.BackColor = BackgroundColor;
+		if (StylesControls)
+		{
+			Remember(form);
+			form.BackColor = BackgroundColor;
+		}
+		else
+		{
+			Restore(form);
+		}
 		foreach (Control control in form.Controls)
 		{
 			Apply(control);
 		}
-		if (form.Visible && !OSHelper.IsWindows11OrGreater)
+		if (RefreshTitleBarByVisibility && form.Visible && !OSHelper.IsWindows11OrGreater)
 		{
 			form.Visible = false;
 			form.Visible = true;
 		}
 	}
 
+	private static void Form_HandleCreated(object sender, EventArgs e)
+	{
+		if (sender is Form form)
+		{
+			Current.ApplyWindowFrame(form);
+		}
+	}
+
+	private void ApplyWindowFrame(Form form)
+	{
+		if (OSHelper.IsWin10_1809_OrGreater)
+		{
+			int attr = (OSHelper.IsWin10_20H1_OrGreater ? 20 : 19);
+			int attrValue = (WindowTitleBarFallbackToImmersiveDarkMode ? 1 : 0);
+			DwmSetWindowAttribute(form.Handle, attr, ref attrValue, 4);
+		}
+		if (OSHelper.IsWindows11OrGreater)
+		{
+			int attrValue2 = (StylesControls ? ColorTranslator.ToWin32(BackgroundColor) : (-1));
+			DwmSetWindowAttribute(form.Handle, 35, ref attrValue2, 4);
+			attrValue2 = (StylesControls ? ColorTranslator.ToWin32(ForegroundColor) : (-1));
+			DwmSetWindowAttribute(form.Handle, 36, ref attrValue2, 4);
+		}
+	}
+
 	public void Apply(Control control)
 	{
-		string text = control.Tag as string;
-		if (text == null || (!"sergiye.Common.Theme.SkipThemeTag".Equals(text) && !"sergiye.Common.Theme.SkipThemeWithChildsTag".Equals(text)))
+		control.SuspendLayout();
+		try
 		{
-			ApplyInner(control);
+			string text = control.Tag as string;
+			if (!StylesControls)
+			{
+				foreach (Control control4 in control.Controls)
+				{
+					Apply(control4);
+				}
+				Unstyle(control);
+				return;
+			}
+			if (text == null || (!"sergiye.Common.Theme.SkipThemeTag".Equals(text) && !"sergiye.Common.Theme.SkipThemeWithChildsTag".Equals(text)))
+			{
+				ApplyInner(control);
+			}
+			else
+			{
+				ApplyCommon(control);
+			}
+			if (text != null && "sergiye.Common.Theme.SkipThemeWithChildsTag".Equals(text))
+			{
+				return;
+			}
+			foreach (Control control5 in control.Controls)
+			{
+				Apply(control5);
+			}
 		}
-		if (text != null && "sergiye.Common.Theme.SkipThemeWithChildsTag".Equals(text))
+		finally
 		{
-			return;
-		}
-		foreach (Control control2 in control.Controls)
-		{
-			Apply(control2);
+			control.ResumeLayout(performLayout: true);
 		}
 	}
 
 	private void ApplyInner(Control control)
 	{
-		if (control is Button button)
+		Remember(control);
+		if (OnBeforeApplyToControl == null || !OnBeforeApplyToControl(control, this))
 		{
+			ApplyByType(control);
+		}
+		ApplyCommon(control);
+		OnAfterApplyToControl?.Invoke(control, this);
+	}
+
+	private void ApplyByType(Control control)
+	{
+		if (!(control is Button button))
+		{
+			if (!(control is ComboBox comboBox))
+			{
+				if (!(control is CheckBox checkBox))
+				{
+					if (!(control is RadioButton radioButton))
+					{
+						if (!(control is LinkLabel linkLabel))
+						{
+							if (!(control is ListBox listBox))
+							{
+								if (!(control is ListView listView))
+								{
+									if (!(control is TabControl tabControl))
+									{
+										if (!(control is TabPage tabPage))
+										{
+											if (!(control is GroupBox groupBox))
+											{
+												if (!(control is PropertyGrid propertyGrid))
+												{
+													if (!(control is DataGridView dataGridView))
+													{
+														if (!(control is NumericUpDown numericUpDown))
+														{
+															if (!(control is DateTimePicker dateTimePicker))
+															{
+																if (control is ProgressBar)
+																{
+																	control.ResetBackColor();
+																	control.ResetForeColor();
+																}
+																else if (OnApplyToControl == null || !OnApplyToControl(control, current))
+																{
+																	control.BackColor = BackgroundColor;
+																	control.ForeColor = ForegroundColor;
+																}
+															}
+															else
+															{
+																dateTimePicker.BackColor = BackgroundColor;
+																dateTimePicker.ForeColor = ForegroundColor;
+															}
+														}
+														else
+														{
+															numericUpDown.BackColor = BackgroundColor;
+															numericUpDown.ForeColor = ForegroundColor;
+														}
+														return;
+													}
+													dataGridView.EnableHeadersVisualStyles = false;
+													dataGridView.BackgroundColor = BackgroundColor;
+													dataGridView.GridColor = LineColor;
+													dataGridView.DefaultCellStyle.BackColor = BackgroundColor;
+													dataGridView.DefaultCellStyle.ForeColor = ForegroundColor;
+													dataGridView.DefaultCellStyle.SelectionBackColor = SelectedBackgroundColor;
+													dataGridView.DefaultCellStyle.SelectionForeColor = SelectedForegroundColor;
+													Color color = ThemeDraw.Mix(BackgroundColor, ForegroundColor, 0.06);
+													DataGridViewCellStyle[] array = new DataGridViewCellStyle[2] { dataGridView.ColumnHeadersDefaultCellStyle, dataGridView.RowHeadersDefaultCellStyle };
+													foreach (DataGridViewCellStyle obj in array)
+													{
+														obj.BackColor = color;
+														obj.ForeColor = ForegroundColor;
+														obj.SelectionBackColor = color;
+														obj.SelectionForeColor = ForegroundColor;
+													}
+													dataGridView.CellPainting -= DataGridView_CellPainting;
+													dataGridView.CellPainting += DataGridView_CellPainting;
+												}
+												else
+												{
+													propertyGrid.BackColor = BackgroundColor;
+													propertyGrid.ForeColor = ForegroundColor;
+													propertyGrid.CategoryForeColor = ForegroundColor;
+													propertyGrid.CategorySplitterColor = LineColor;
+													propertyGrid.CommandsActiveLinkColor = HyperlinkColor;
+													propertyGrid.CommandsDisabledLinkColor = InfoColor;
+													propertyGrid.CommandsLinkColor = HyperlinkColor;
+													propertyGrid.CommandsBackColor = BackgroundColor;
+													propertyGrid.CommandsBorderColor = LineColor;
+													propertyGrid.CommandsForeColor = ForegroundColor;
+													propertyGrid.DisabledItemForeColor = InfoColor;
+													propertyGrid.LineColor = LineColor;
+													propertyGrid.SelectedItemWithFocusBackColor = SelectedBackgroundColor;
+													propertyGrid.SelectedItemWithFocusForeColor = SelectedForegroundColor;
+													propertyGrid.ViewBackColor = BackgroundColor;
+													propertyGrid.ViewBorderColor = StrongLineColor;
+													propertyGrid.ViewForeColor = ForegroundColor;
+												}
+											}
+											else
+											{
+												groupBox.BackColor = BackgroundColor;
+												groupBox.ForeColor = ForegroundColor;
+											}
+										}
+										else
+										{
+											tabPage.UseVisualStyleBackColor = true;
+											tabPage.BorderStyle = BorderStyle.None;
+											control.BackColor = BackgroundColor;
+											control.ForeColor = ForegroundColor;
+										}
+									}
+									else
+									{
+										control.BackColor = BackgroundColor;
+										control.ForeColor = ForegroundColor;
+										tabControl.DrawMode = TabDrawMode.OwnerDrawFixed;
+										tabControl.DrawItem -= TabControl_DrawItem;
+										tabControl.DrawItem += TabControl_DrawItem;
+									}
+								}
+								else
+								{
+									control.BackColor = BackgroundColor;
+									control.ForeColor = ForegroundColor;
+									listView.OwnerDraw = true;
+									listView.DrawColumnHeader -= ListView_DrawColumnHeader;
+									listView.DrawColumnHeader += ListView_DrawColumnHeader;
+									listView.DrawSubItem -= ListView_DrawSubItem;
+									listView.DrawSubItem += ListView_DrawSubItem;
+								}
+							}
+							else
+							{
+								listBox.ForeColor = ForegroundColor;
+								listBox.BackColor = BackgroundColor;
+							}
+						}
+						else
+						{
+							linkLabel.LinkColor = HyperlinkColor;
+						}
+					}
+					else
+					{
+						radioButton.ForeColor = ForegroundColor;
+						radioButton.BackColor = radioButton.Parent?.BackColor ?? BackgroundColor;
+						radioButton.FlatStyle = FlatStyle.Flat;
+						radioButton.Paint -= RadioButton_DrawItem;
+						radioButton.Paint += RadioButton_DrawItem;
+					}
+				}
+				else
+				{
+					checkBox.ForeColor = ForegroundColor;
+					checkBox.BackColor = checkBox.Parent?.BackColor ?? BackgroundColor;
+					checkBox.FlatStyle = FlatStyle.Flat;
+					checkBox.Paint -= CheckBox_DrawItem;
+					checkBox.Paint += CheckBox_DrawItem;
+					if (checkBox.Appearance == Appearance.Button)
+					{
+						checkBox.Paint -= CheckBox_DrawButtonItem;
+						checkBox.Paint += CheckBox_DrawButtonItem;
+						checkBox.MouseEnter -= Button_MouseEnter;
+						checkBox.MouseLeave -= Button_MouseLeave;
+						checkBox.MouseEnter += Button_MouseEnter;
+						checkBox.MouseLeave += Button_MouseLeave;
+					}
+				}
+			}
+			else
+			{
+				comboBox.ForeColor = ForegroundColor;
+				comboBox.BackColor = BackgroundColor;
+				comboBox.FlatStyle = FlatStyle.Flat;
+				comboBox.DrawMode = DrawMode.OwnerDrawFixed;
+				comboBox.DrawItem -= ComboBox_DrawItem;
+				comboBox.DrawItem += ComboBox_DrawItem;
+				comboBox.SizeChanged -= ComboBox_SizeChanged;
+				comboBox.SizeChanged += ComboBox_SizeChanged;
+			}
+		}
+		else
+		{
+			button.BackColor = BackgroundColor;
 			button.ForeColor = ForegroundColor;
 			button.FlatStyle = FlatStyle.Flat;
 			button.FlatAppearance.BorderColor = ForegroundColor;
@@ -232,130 +552,323 @@ public abstract class Theme
 			button.MouseEnter += Button_MouseEnter;
 			button.MouseLeave += Button_MouseLeave;
 		}
-		if (control is ComboBox comboBox)
+	}
+
+	private static void Remember(Control control)
+	{
+		if (!Originals.TryGetValue(control, out var _))
 		{
-			comboBox.ForeColor = ForegroundColor;
-			comboBox.BackColor = BackgroundColor;
-			comboBox.FlatStyle = FlatStyle.Flat;
-			comboBox.DrawMode = DrawMode.OwnerDrawFixed;
-			comboBox.DrawItem -= ComboBox_DrawItem;
-			comboBox.DrawItem += ComboBox_DrawItem;
+			Originals.Add(control, Capture(control));
 		}
-		if (control is CheckBox checkBox)
+	}
+
+	private static void Restore(Control control)
+	{
+		if (Originals.TryGetValue(control, out var value))
 		{
-			checkBox.ForeColor = ForegroundColor;
-			checkBox.BackColor = BackgroundColor;
-			checkBox.FlatStyle = FlatStyle.Flat;
-			checkBox.Paint -= CheckBox_DrawItem;
-			checkBox.Paint += CheckBox_DrawItem;
-			if (checkBox.Appearance == Appearance.Button)
+			value();
+		}
+	}
+
+	private static Action CaptureColors(Control control, bool assignBack = false)
+	{
+		PropertyDescriptorCollection properties = TypeDescriptor.GetProperties(control);
+		Color back = control.BackColor;
+		Color fore = control.ForeColor;
+		bool backSet = properties["BackColor"]?.ShouldSerializeValue(control) ?? true;
+		bool foreSet = properties["ForeColor"]?.ShouldSerializeValue(control) ?? true;
+		return delegate
+		{
+			if (backSet || assignBack)
 			{
-				checkBox.Paint -= CheckBox_DrawButtonItem;
-				checkBox.Paint += CheckBox_DrawButtonItem;
-				checkBox.MouseEnter -= Button_MouseEnter;
-				checkBox.MouseLeave -= Button_MouseLeave;
-				checkBox.MouseEnter += Button_MouseEnter;
-				checkBox.MouseLeave += Button_MouseLeave;
+				control.BackColor = back;
 			}
-		}
-		if (control is RadioButton radioButton)
+			else
+			{
+				control.ResetBackColor();
+			}
+			if (foreSet)
+			{
+				control.ForeColor = fore;
+			}
+			else
+			{
+				control.ResetForeColor();
+			}
+		};
+	}
+
+	private static Action CaptureStyle(DataGridViewCellStyle style)
+	{
+		Color back = style.BackColor;
+		Color fore = style.ForeColor;
+		Color selectionBack = style.SelectionBackColor;
+		Color selectionFore = style.SelectionForeColor;
+		return delegate
 		{
-			radioButton.ForeColor = ForegroundColor;
-			radioButton.BackColor = BackgroundColor;
-			radioButton.FlatStyle = FlatStyle.Flat;
-			radioButton.Paint -= RadioButton_DrawItem;
-			radioButton.Paint += RadioButton_DrawItem;
-		}
-		else if (control is LinkLabel linkLabel)
+			style.BackColor = back;
+			style.ForeColor = fore;
+			style.SelectionBackColor = selectionBack;
+			style.SelectionForeColor = selectionFore;
+		};
+	}
+
+	private static Action Keep(Color value, Action<Color> set)
+	{
+		return delegate
 		{
-			linkLabel.LinkColor = HyperlinkColor;
-		}
-		else if (control is ListBox listBox)
+			set(value);
+		};
+	}
+
+	private static Action Capture(Control control)
+	{
+		Action colors = CaptureColors(control, control is UpDownBase || control is DateTimePicker);
+		Button button = control as Button;
+		if (button == null)
 		{
-			listBox.ForeColor = ForegroundColor;
-			listBox.BackColor = BackgroundColor;
+			ComboBox comboBox = control as ComboBox;
+			if (comboBox == null)
+			{
+				CheckBox checkBox = control as CheckBox;
+				if (checkBox == null)
+				{
+					RadioButton radioButton = control as RadioButton;
+					if (radioButton == null)
+					{
+						ListView listView = control as ListView;
+						if (listView == null)
+						{
+							TabControl tabControl = control as TabControl;
+							if (tabControl == null)
+							{
+								TabPage tabPage = control as TabPage;
+								if (tabPage == null)
+								{
+									PropertyGrid propertyGrid = control as PropertyGrid;
+									if (propertyGrid == null)
+									{
+										DataGridView dataGridView = control as DataGridView;
+										if (dataGridView != null)
+										{
+											bool headersVisualStyles = dataGridView.EnableHeadersVisualStyles;
+											Color background = dataGridView.BackgroundColor;
+											Color gridColor = dataGridView.GridColor;
+											Action cells = CaptureStyle(dataGridView.DefaultCellStyle);
+											Action columnHeaders = CaptureStyle(dataGridView.ColumnHeadersDefaultCellStyle);
+											Action rowHeaders = CaptureStyle(dataGridView.RowHeadersDefaultCellStyle);
+											return delegate
+											{
+												dataGridView.CellPainting -= DataGridView_CellPainting;
+												colors();
+												dataGridView.BackgroundColor = background;
+												dataGridView.GridColor = gridColor;
+												cells();
+												columnHeaders();
+												rowHeaders();
+												dataGridView.EnableHeadersVisualStyles = headersVisualStyles;
+											};
+										}
+										return colors;
+									}
+									Action[] values = new Action[15]
+									{
+										Keep(propertyGrid.CategoryForeColor, delegate(Color v)
+										{
+											propertyGrid.CategoryForeColor = v;
+										}),
+										Keep(propertyGrid.CategorySplitterColor, delegate(Color v)
+										{
+											propertyGrid.CategorySplitterColor = v;
+										}),
+										Keep(propertyGrid.CommandsActiveLinkColor, delegate(Color v)
+										{
+											propertyGrid.CommandsActiveLinkColor = v;
+										}),
+										Keep(propertyGrid.CommandsDisabledLinkColor, delegate(Color v)
+										{
+											propertyGrid.CommandsDisabledLinkColor = v;
+										}),
+										Keep(propertyGrid.CommandsLinkColor, delegate(Color v)
+										{
+											propertyGrid.CommandsLinkColor = v;
+										}),
+										Keep(propertyGrid.CommandsBackColor, delegate(Color v)
+										{
+											propertyGrid.CommandsBackColor = v;
+										}),
+										Keep(propertyGrid.CommandsBorderColor, delegate(Color v)
+										{
+											propertyGrid.CommandsBorderColor = v;
+										}),
+										Keep(propertyGrid.CommandsForeColor, delegate(Color v)
+										{
+											propertyGrid.CommandsForeColor = v;
+										}),
+										Keep(propertyGrid.DisabledItemForeColor, delegate(Color v)
+										{
+											propertyGrid.DisabledItemForeColor = v;
+										}),
+										Keep(propertyGrid.LineColor, delegate(Color v)
+										{
+											propertyGrid.LineColor = v;
+										}),
+										Keep(propertyGrid.SelectedItemWithFocusBackColor, delegate(Color v)
+										{
+											propertyGrid.SelectedItemWithFocusBackColor = v;
+										}),
+										Keep(propertyGrid.SelectedItemWithFocusForeColor, delegate(Color v)
+										{
+											propertyGrid.SelectedItemWithFocusForeColor = v;
+										}),
+										Keep(propertyGrid.ViewBackColor, delegate(Color v)
+										{
+											propertyGrid.ViewBackColor = v;
+										}),
+										Keep(propertyGrid.ViewBorderColor, delegate(Color v)
+										{
+											propertyGrid.ViewBorderColor = v;
+										}),
+										Keep(propertyGrid.ViewForeColor, delegate(Color v)
+										{
+											propertyGrid.ViewForeColor = v;
+										})
+									};
+									return delegate
+									{
+										colors();
+										Action[] array = values;
+										for (int i = 0; i < array.Length; i++)
+										{
+											array[i]();
+										}
+									};
+								}
+								bool useVisualStyleBackColor = tabPage.UseVisualStyleBackColor;
+								BorderStyle borderStyle = tabPage.BorderStyle;
+								return delegate
+								{
+									colors();
+									tabPage.BorderStyle = borderStyle;
+									tabPage.UseVisualStyleBackColor = useVisualStyleBackColor;
+								};
+							}
+							TabDrawMode drawMode = tabControl.DrawMode;
+							return delegate
+							{
+								tabControl.DrawItem -= TabControl_DrawItem;
+								colors();
+								tabControl.DrawMode = drawMode;
+							};
+						}
+						bool ownerDraw = listView.OwnerDraw;
+						return delegate
+						{
+							listView.DrawColumnHeader -= ListView_DrawColumnHeader;
+							listView.DrawSubItem -= ListView_DrawSubItem;
+							colors();
+							listView.OwnerDraw = ownerDraw;
+						};
+					}
+					FlatStyle flatStyle = radioButton.FlatStyle;
+					return delegate
+					{
+						radioButton.Paint -= RadioButton_DrawItem;
+						colors();
+						radioButton.FlatStyle = flatStyle;
+					};
+				}
+				FlatStyle flatStyle2 = checkBox.FlatStyle;
+				return delegate
+				{
+					checkBox.Paint -= CheckBox_DrawItem;
+					checkBox.Paint -= CheckBox_DrawButtonItem;
+					checkBox.MouseEnter -= Button_MouseEnter;
+					checkBox.MouseLeave -= Button_MouseLeave;
+					colors();
+					checkBox.FlatStyle = flatStyle2;
+				};
+			}
+			FlatStyle flatStyle3 = comboBox.FlatStyle;
+			DrawMode drawMode2 = comboBox.DrawMode;
+			return delegate
+			{
+				comboBox.DrawItem -= ComboBox_DrawItem;
+				comboBox.SizeChanged -= ComboBox_SizeChanged;
+				colors();
+				comboBox.FlatStyle = flatStyle3;
+				comboBox.DrawMode = drawMode2;
+			};
 		}
-		else if (control is ListView listView)
+		FlatStyle flatStyle4 = button.FlatStyle;
+		Color border = button.FlatAppearance.BorderColor;
+		Color mouseOver = button.FlatAppearance.MouseOverBackColor;
+		return delegate
 		{
-			control.BackColor = BackgroundColor;
-			control.ForeColor = ForegroundColor;
-			listView.OwnerDraw = true;
-			listView.DrawColumnHeader -= ListView_DrawColumnHeader;
-			listView.DrawColumnHeader += ListView_DrawColumnHeader;
-			listView.DrawSubItem -= ListView_DrawSubItem;
-			listView.DrawSubItem += ListView_DrawSubItem;
-		}
-		else if (control is TabControl tabControl)
-		{
-			control.BackColor = BackgroundColor;
-			control.ForeColor = ForegroundColor;
-			tabControl.DrawMode = TabDrawMode.OwnerDrawFixed;
-			tabControl.DrawItem -= TabControl_DrawItem;
-			tabControl.DrawItem += TabControl_DrawItem;
-		}
-		else if (control is TabPage tabPage)
-		{
-			tabPage.UseVisualStyleBackColor = true;
-			tabPage.BorderStyle = BorderStyle.None;
-			control.BackColor = BackgroundColor;
-			control.ForeColor = ForegroundColor;
-		}
-		else if (control is GroupBox groupBox)
-		{
-			groupBox.BackColor = BackgroundColor;
-			groupBox.ForeColor = ForegroundColor;
-		}
-		else if (control is PropertyGrid propertyGrid)
-		{
-			propertyGrid.BackColor = BackgroundColor;
-			propertyGrid.ForeColor = ForegroundColor;
-			propertyGrid.CategoryForeColor = ForegroundColor;
-			propertyGrid.CategorySplitterColor = LineColor;
-			propertyGrid.CommandsActiveLinkColor = HyperlinkColor;
-			propertyGrid.CommandsDisabledLinkColor = InfoColor;
-			propertyGrid.CommandsLinkColor = HyperlinkColor;
-			propertyGrid.CommandsBackColor = BackgroundColor;
-			propertyGrid.CommandsBorderColor = LineColor;
-			propertyGrid.CommandsForeColor = ForegroundColor;
-			propertyGrid.DisabledItemForeColor = InfoColor;
-			propertyGrid.LineColor = LineColor;
-			propertyGrid.SelectedItemWithFocusBackColor = SelectedBackgroundColor;
-			propertyGrid.SelectedItemWithFocusForeColor = SelectedForegroundColor;
-			propertyGrid.ViewBackColor = BackgroundColor;
-			propertyGrid.ViewBorderColor = StrongLineColor;
-			propertyGrid.ViewForeColor = ForegroundColor;
-		}
-		else if (control is NumericUpDown numericUpDown)
-		{
-			numericUpDown.BackColor = BackgroundColor;
-			numericUpDown.ForeColor = ForegroundColor;
-		}
-		else if (control is DateTimePicker dateTimePicker)
-		{
-			dateTimePicker.BackColor = BackgroundColor;
-			dateTimePicker.ForeColor = ForegroundColor;
-		}
-		else if (OnApplyToControl == null || !OnApplyToControl(control, current))
-		{
-			control.BackColor = BackgroundColor;
-			control.ForeColor = ForegroundColor;
-		}
+			button.MouseEnter -= Button_MouseEnter;
+			button.MouseLeave -= Button_MouseLeave;
+			colors();
+			button.FlatStyle = flatStyle4;
+			button.FlatAppearance.BorderColor = border;
+			button.FlatAppearance.MouseOverBackColor = mouseOver;
+		};
+	}
+
+	private void Unstyle(Control control)
+	{
+		Restore(control);
 		if (control is IThemeApplicable themeApplicable)
 		{
 			themeApplicable.ApplyTheme(this);
 		}
-		if (WindowTitleBarFallbackToImmersiveDarkMode)
+		if (control.IsHandleCreated && !(control is ProgressBar))
 		{
-			SetWindowTheme(control.Handle, "DarkMode_Explorer", null);
+			SetWindowTheme(control.Handle, null, null);
+			control.Invalidate(invalidateChildren: true);
 		}
-		else
+		OnAfterApplyToControl?.Invoke(control, this);
+	}
+
+	private void ApplyCommon(Control control)
+	{
+		if (control is IThemeApplicable themeApplicable)
 		{
-			SetWindowTheme(control.Handle, "Explorer", null);
+			themeApplicable.ApplyTheme(this);
+		}
+		if (control.IsHandleCreated)
+		{
+			SetControlWindowTheme(control);
+			return;
+		}
+		control.HandleCreated -= Control_HandleCreated;
+		control.HandleCreated += Control_HandleCreated;
+	}
+
+	private static void Control_HandleCreated(object sender, EventArgs e)
+	{
+		if (sender is Control controlWindowTheme)
+		{
+			SetControlWindowTheme(controlWindowTheme);
+		}
+	}
+
+	private static void SetControlWindowTheme(Control control)
+	{
+		if (Current.StylesControls && !(control is ProgressBar))
+		{
+			SetWindowTheme(control.Handle, Current.WindowTitleBarFallbackToImmersiveDarkMode ? "DarkMode_Explorer" : "Explorer", null);
 		}
 	}
 
 	private static void CurrentColorsChanged()
 	{
+		UpdateDrawResources();
+		OnCurrentChanged?.Invoke();
+	}
+
+	private static void UpdateDrawResources()
+	{
+		IDisposable[] obj = new IDisposable[7] { BackgroundBrush, ForegroundBrush, SelectedBackBrush, SelectedForeBrush, SelectedForePen, ForegroundPen, LinePen };
 		BackgroundBrush = new SolidBrush(current.BackgroundColor);
 		ForegroundBrush = new SolidBrush(current.ForegroundColor);
 		SelectedBackBrush = new SolidBrush(current.SelectedBackgroundColor);
@@ -363,7 +876,11 @@ public abstract class Theme
 		SelectedForePen = new Pen(current.SelectedForegroundColor, 2f);
 		ForegroundPen = new Pen(current.ForegroundColor, 2f);
 		LinePen = new Pen(current.LineColor, 2f);
-		OnCurrentChanged?.Invoke();
+		IDisposable[] array = obj;
+		for (int i = 0; i < array.Length; i++)
+		{
+			array[i]?.Dispose();
+		}
 	}
 
 	public Bitmap GetBitmapFromImage(Image image, Size size, bool invertForDarkTheme = true)
@@ -384,44 +901,87 @@ public abstract class Theme
 		return bitmap;
 	}
 
-	private void Button_MouseEnter(object sender, EventArgs e)
+	private static void Button_MouseEnter(object sender, EventArgs e)
 	{
 		if (sender is Button button)
 		{
-			button.ForeColor = SelectedForegroundColor;
+			button.ForeColor = Current.SelectedForegroundColor;
 		}
 		if (sender is CheckBox checkBox)
 		{
-			checkBox.BackColor = SelectedBackgroundColor;
-			checkBox.ForeColor = SelectedForegroundColor;
+			checkBox.BackColor = Current.SelectedBackgroundColor;
+			checkBox.ForeColor = Current.SelectedForegroundColor;
 		}
 	}
 
-	private void Button_MouseLeave(object sender, EventArgs e)
+	private static void Button_MouseLeave(object sender, EventArgs e)
 	{
 		if (sender is Button button)
 		{
-			button.ForeColor = ForegroundColor;
+			button.ForeColor = Current.ForegroundColor;
 		}
 		if (sender is CheckBox checkBox)
 		{
-			checkBox.BackColor = BackgroundColor;
-			checkBox.ForeColor = ForegroundColor;
+			checkBox.BackColor = Current.BackgroundColor;
+			checkBox.ForeColor = Current.ForegroundColor;
 		}
 	}
 
-	private void ComboBox_DrawItem(object sender, DrawItemEventArgs e)
+	private static void ComboBox_SizeChanged(object sender, EventArgs e)
+	{
+		if (sender is ComboBox comboBox)
+		{
+			comboBox.Invalidate(invalidateChildren: true);
+		}
+	}
+
+	private static void ComboBox_DrawItem(object sender, DrawItemEventArgs e)
 	{
 		if (e.Index >= 0 && sender is ComboBox comboBox)
 		{
 			bool flag = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
 			e.Graphics.FillRectangle(flag ? SelectedBackBrush : BackgroundBrush, e.Bounds);
-			e.Graphics.DrawString(comboBox.Items[e.Index].ToString(), e.Font, flag ? SelectedForeBrush : ForegroundBrush, e.Bounds);
+			e.Graphics.DrawString(comboBox.GetItemText(comboBox.Items[e.Index]), e.Font, flag ? SelectedForeBrush : ForegroundBrush, e.Bounds);
 			e.DrawFocusRectangle();
 		}
 	}
 
-	private void CheckBox_DrawItem(object sender, PaintEventArgs e)
+	private static void DataGridView_CellPainting(object sender, DataGridViewCellPaintingEventArgs e)
+	{
+		if (!IsThemedCheckboxEnabled || !(sender is DataGridView dataGridView) || e.RowIndex < 0 || e.ColumnIndex < 0 || !(dataGridView.Columns[e.ColumnIndex] is DataGridViewCheckBoxColumn))
+		{
+			return;
+		}
+		e.Paint(e.ClipBounds, e.PaintParts & ~DataGridViewPaintParts.ContentForeground);
+		int num2;
+		if (!(e.FormattedValue is CheckState checkState))
+		{
+			object formattedValue = e.FormattedValue;
+			bool flag = default(bool);
+			int num;
+			if (formattedValue is bool)
+			{
+				flag = (bool)formattedValue;
+				num = 1;
+			}
+			else
+			{
+				num = 0;
+			}
+			num2 = ((((uint)num & (flag ? 1u : 0u)) != 0) ? 1 : 0);
+		}
+		else
+		{
+			num2 = (int)checkState;
+		}
+		CheckState state = (CheckState)num2;
+		int num3 = 13 * DpiOf(dataGridView) / 96;
+		Rectangle box = new Rectangle(e.CellBounds.Left + (e.CellBounds.Width - num3) / 2, e.CellBounds.Top + (e.CellBounds.Height - num3) / 2, num3, num3);
+		ThemeDraw.DrawCheckBox(e.Graphics, box, state, Current);
+		e.Handled = true;
+	}
+
+	private static void CheckBox_DrawItem(object sender, PaintEventArgs e)
 	{
 		if (!(sender is CheckBox checkBox))
 		{
@@ -435,7 +995,7 @@ public abstract class Theme
 		if (IsThemedCheckboxEnabled && checkBox.Checked)
 		{
 			e.Graphics.FillRectangle(SelectedBackBrush, rectangle);
-			ControlPaint.DrawBorder(e.Graphics, rectangle, StrongLineColor, ButtonBorderStyle.Solid);
+			ControlPaint.DrawBorder(e.Graphics, rectangle, Current.StrongLineColor, ButtonBorderStyle.Solid);
 			if (checkBox.CheckState == CheckState.Checked)
 			{
 				int num = Math.Min(rectangle.Height, rectangle.Width) / 3;
@@ -460,19 +1020,19 @@ public abstract class Theme
 		{
 			CheckBoxRenderer.DrawCheckBox(e.Graphics, rectangle.Location, checkBoxState);
 		}
-		TextRenderer.DrawText(bounds: new Rectangle(glyphSize.Width, 0, checkBox.Width - glyphSize.Width, checkBox.Height), dc: e.Graphics, text: checkBox.Text, font: checkBox.Font, foreColor: checkBox.Enabled ? checkBox.ForeColor : DisabledColor, flags: TextFormatFlags.VerticalCenter);
+		TextRenderer.DrawText(bounds: new Rectangle(glyphSize.Width, 0, checkBox.Width - glyphSize.Width, checkBox.Height), dc: e.Graphics, text: checkBox.Text, font: checkBox.Font, foreColor: checkBox.Enabled ? checkBox.ForeColor : Current.DisabledColor, flags: TextFormatFlags.VerticalCenter);
 	}
 
-	private void CheckBox_DrawButtonItem(object sender, PaintEventArgs e)
+	private static void CheckBox_DrawButtonItem(object sender, PaintEventArgs e)
 	{
 		if (sender is CheckBox checkBox)
 		{
-			e.Graphics.Clear(checkBox.Checked ? SelectedBackgroundColor : checkBox.BackColor);
-			TextRenderer.DrawText(e.Graphics, checkBox.Text, checkBox.Font, e.ClipRectangle, checkBox.Checked ? SelectedForegroundColor : checkBox.ForeColor, GetTextAlignment(checkBox.TextAlign));
+			e.Graphics.Clear(checkBox.Checked ? Current.SelectedBackgroundColor : checkBox.BackColor);
+			TextRenderer.DrawText(e.Graphics, checkBox.Text, checkBox.Font, e.ClipRectangle, checkBox.Checked ? Current.SelectedForegroundColor : checkBox.ForeColor, GetTextAlignment(checkBox.TextAlign));
 		}
 	}
 
-	private void RadioButton_DrawItem(object sender, PaintEventArgs e)
+	private static void RadioButton_DrawItem(object sender, PaintEventArgs e)
 	{
 		if (sender is RadioButton radioButton)
 		{
@@ -491,17 +1051,17 @@ public abstract class Theme
 			{
 				ControlPaint.DrawRadioButton(e.Graphics, rectangle, ButtonState.Normal);
 			}
-			TextRenderer.DrawText(bounds: new Rectangle(glyphSize.Width, 0, radioButton.Width - glyphSize.Width, radioButton.Height), dc: e.Graphics, text: radioButton.Text, font: radioButton.Font, foreColor: radioButton.Enabled ? radioButton.ForeColor : DisabledColor, flags: TextFormatFlags.VerticalCenter);
+			TextRenderer.DrawText(bounds: new Rectangle(glyphSize.Width, 0, radioButton.Width - glyphSize.Width, radioButton.Height), dc: e.Graphics, text: radioButton.Text, font: radioButton.Font, foreColor: radioButton.Enabled ? radioButton.ForeColor : Current.DisabledColor, flags: TextFormatFlags.VerticalCenter);
 		}
 	}
 
-	private void ListView_DrawColumnHeader(object sender, DrawListViewColumnHeaderEventArgs e)
+	private static void ListView_DrawColumnHeader(object sender, DrawListViewColumnHeaderEventArgs e)
 	{
 		e.Graphics.FillRectangle(BackgroundBrush, e.Bounds);
 		e.Graphics.DrawString(e.Header.Text, e.Font, ForegroundBrush, e.Bounds);
 	}
 
-	private void ListView_DrawSubItem(object sender, DrawListViewSubItemEventArgs e)
+	private static void ListView_DrawSubItem(object sender, DrawListViewSubItemEventArgs e)
 	{
 		if (!(sender is ListView listView))
 		{
@@ -518,7 +1078,7 @@ public abstract class Theme
 			if (e.ColumnIndex == 0 || listView.FullRowSelect)
 			{
 				e.Graphics.FillRectangle(SelectedBackBrush, e.Bounds);
-				foreColor = SelectedForegroundColor;
+				foreColor = Current.SelectedForegroundColor;
 			}
 		}
 		else
@@ -552,7 +1112,7 @@ public abstract class Theme
 		TextRenderer.DrawText(e.Graphics, e.SubItem.Text, e.SubItem.Font, bounds, foreColor, textAlignment);
 	}
 
-	private void TabControl_DrawItem(object sender, DrawItemEventArgs e)
+	private static void TabControl_DrawItem(object sender, DrawItemEventArgs e)
 	{
 		if (sender is TabControl tabControl)
 		{
@@ -561,11 +1121,11 @@ public abstract class Theme
 			Rectangle bounds = e.Bounds;
 			int y = ((e.State != DrawItemState.Selected) ? 1 : (-2));
 			bounds.Offset(1, y);
-			TextRenderer.DrawText(e.Graphics, tabPage.Text, e.Font, bounds, ForegroundColor);
+			TextRenderer.DrawText(e.Graphics, tabPage.Text, e.Font, bounds, Current.ForegroundColor);
 		}
 	}
 
-	private TextFormatFlags GetTextAlignment(ListView lstView, int colIndex)
+	private static TextFormatFlags GetTextAlignment(ListView lstView, int colIndex)
 	{
 		TextFormatFlags textFormatFlags = ((lstView.View != View.Tile) ? TextFormatFlags.VerticalCenter : ((colIndex != 0) ? TextFormatFlags.Bottom : TextFormatFlags.Default));
 		if (lstView.View == View.Details)
@@ -579,7 +1139,7 @@ public abstract class Theme
 		return textFormatFlags;
 	}
 
-	private TextFormatFlags GetTextAlignment(System.Drawing.ContentAlignment alignment)
+	private static TextFormatFlags GetTextAlignment(System.Drawing.ContentAlignment alignment)
 	{
 		return alignment switch
 		{
@@ -655,13 +1215,4 @@ public abstract class Theme
 
 	[DllImport("uxtheme.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
 	private static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
-
-	private static bool IsWindows10OrGreater(int build = -1)
-	{
-		if (Environment.OSVersion.Version.Major >= 10)
-		{
-			return Environment.OSVersion.Version.Build >= build;
-		}
-		return false;
-	}
 }
