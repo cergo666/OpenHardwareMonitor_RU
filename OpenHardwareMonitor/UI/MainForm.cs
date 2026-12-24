@@ -65,17 +65,22 @@ internal sealed partial class MainForm : Form
     private DateTime _lastPowerResetTime;
     private DateTime _nextUpdateCheckTime;
 
+    private const string CustomSensorColumnWidthSetting = "treeView.Columns.Sensor.CustomWidth";
+    private readonly UserOption _fitColumns;
+    private volatile bool _sensorColumnContentChanged = true;
+    private int _sensorColumnContentWidth;
+    private int _customSensorColumnWidth; // 0 = fit to the content
+    private int _sensorColumnWidth;
+
     public MainForm()
     {
         InitializeComponent();
 
-        sensor.WidthChanged += delegate { TreeView_ColumnWidthChanged(sensor); };
-        value.WidthChanged += delegate { TreeView_ColumnWidthChanged(value); };
-        min.WidthChanged += delegate { TreeView_ColumnWidthChanged(min); };
-        max.WidthChanged += delegate { TreeView_ColumnWidthChanged(max); };
-
         _settings = new PersistentSettings();
         _settings.Load();
+
+        _customSensorColumnWidth = _settings.GetValue(CustomSensorColumnWidthSetting, 0);
+        _fitColumns = new UserOption("fitColumnsMenuItem", false, fitColumnsMenuItem, _settings);
 
         _plotPanel = new PlotPanel(_settings) { Font = SystemFonts.MessageBoxFont, Dock = DockStyle.Fill };
         _strokeThickness = new UserRadioGroup("plotStroke", 1, [strokeThickness1ptMenuItem, strokeThickness2ptMenuItem, strokeThickness3ptMenuItem, strokeThickness4ptMenuItem], _settings);
@@ -126,11 +131,20 @@ internal sealed partial class MainForm : Form
             column.Width = Math.Max(20, Math.Min(400, _settings.GetValue("treeView.Columns." + column.Header + ".Width", column.Width)));
         }
 
+        foreach (TreeColumn column in treeView.Columns)
+            column.WidthChanged += delegate { FillWithNextColumn(column); };
+        treeView.ColumnWidthChanged += TreeView_ColumnWidthChanged;
+        _fitColumns.Changed += delegate { FitSensorColumn(); };
+        nodeTextBoxText.ChangesApplied += delegate { _sensorColumnContentChanged = true; };
+
         TreeModel treeModel = new();
         _root = new Node(Environment.MachineName) { Image = EmbeddedResources.GetImage("computer.png") };
 
         treeModel.Nodes.Add(_root);
         treeView.Model = treeModel;
+        treeModel.StructureChanged += TreeModel_NodesRebuilt;
+        treeModel.NodesInserted += TreeModel_NodesRebuilt;
+        treeModel.NodesRemoved += delegate { _sensorColumnContentChanged = true; };
         treeView.DrawControl += (_, args) =>
         {
             // if (args.Node.IsSelected)
@@ -188,18 +202,21 @@ internal sealed partial class MainForm : Form
         showHiddenSensors.Changed += delegate { treeModel.ForceVisible = showHiddenSensors.Value; };
 
         UserOption showValue = new("valueMenuItem", true, valueMenuItem, _settings);
-        showValue.Changed += delegate { treeView.Columns[1].IsVisible = showValue.Value; };
+        showValue.Changed += delegate {
+            treeView.Columns[1].IsVisible = showValue.Value;
+            UpdateSensorColumnWidth();
+        };
 
         UserOption showMin = new("minMenuItem", false, minMenuItem, _settings);
-        showMin.Changed += (s, e) => {
+        showMin.Changed += delegate {
             treeView.Columns[2].IsVisible = showMin.Value;
-            TreeView_SizeChanged(s, e);
+            UpdateSensorColumnWidth();
         };
 
         UserOption showMax = new("maxMenuItem", true, maxMenuItem, _settings);
-        showMax.Changed += (s, e) => {
+        showMax.Changed += delegate {
             treeView.Columns[3].IsVisible = showMax.Value;
-            TreeView_SizeChanged(s, e);
+            UpdateSensorColumnWidth();
         };
 
         var _ = new UserOption("startMinMenuItem", false, startMinMenuItem, _settings);
@@ -907,7 +924,9 @@ internal sealed partial class MainForm : Form
         if (!backgroundUpdater.IsBusy)
             backgroundUpdater.RunWorkerAsync();
 
-        RestoreCollapsedNodeState(treeView);
+        RestoreCollapsedNodeState(treeView.Root);
+        if (_fitColumns.Value && _sensorColumnContentChanged)
+            FitSensorColumn();
 
         if (_nextUpdateCheckTime != DateTime.MinValue && _nextUpdateCheckTime < DateTime.Now)
         {
@@ -921,7 +940,7 @@ internal sealed partial class MainForm : Form
         if (_settings == null)
             return;
 
-        foreach (TreeColumn column in treeView.Columns)
+        foreach (TreeColumn column in treeView.Columns.Skip(1))
             _settings.SetValue("treeView.Columns." + column.Header + ".Width", column.Width);
 
         _plotPanel.SetCurrentSettings();
@@ -959,21 +978,26 @@ internal sealed partial class MainForm : Form
 
         Bounds = newBounds;
 
-        RestoreCollapsedNodeState(treeView);
-        treeView.Width += 1; //just to apply column auto-resize
+        RestoreCollapsedNodeState(treeView.Root);
+        FitSensorColumn();
     }
 
-    private void RestoreCollapsedNodeState(TreeViewAdv treeViewAdv)
+    // The tree view expands every node it rebuilds, so collapse the ones that were collapsed.
+    private void TreeModel_NodesRebuilt(object sender, TreePathEventArgs e)
     {
-        var collapsedHwNodes = treeViewAdv.AllNodes
-                                          .Where(n => n.IsExpanded && n.Tag is IExpandPersistNode expandPersistNode && !expandPersistNode.Expanded)
-                                          .OrderByDescending(n => n.Level)
-                                          .ToList();
+        _sensorColumnContentChanged = true;
+        TreeNodeAdv node = treeView.FindNode(e.Path);
+        if (node != null)
+            RestoreCollapsedNodeState(node);
+    }
 
-        foreach (TreeNodeAdv node in collapsedHwNodes)
-        {
+    private static void RestoreCollapsedNodeState(TreeNodeAdv node)
+    {
+        foreach (TreeNodeAdv child in node.Children)
+            RestoreCollapsedNodeState(child);
+
+        if (node.IsExpanded && node.Tag is IExpandPersistNode { Expanded: false })
             node.Collapse(false);
-        }
     }
 
     private void CloseApplication(object sender, EventArgs e)
@@ -1084,8 +1108,11 @@ internal sealed partial class MainForm : Form
             return;
 
         NodeControlInfo info = treeView.GetNodeControlInfoAt(new Point(m.X, m.Y));
+        if (info.Node == null)
+            return;
+
         treeView.SelectedNode = info.Node;
-        if (m.Button != MouseButtons.Right || info.Node == null)
+        if (m.Button != MouseButtons.Right)
             return;
 
         ToolStripMenuItem item;
@@ -1104,6 +1131,9 @@ internal sealed partial class MainForm : Form
                     item = new ToolStripMenuItem("Rename (F2)");
                     item.Click += delegate { nodeTextBoxText.BeginEdit(); };
                     treeContextMenu.Items.Add(item);
+
+                    if (node.HasCustomName)
+                        AddRevertNameMenuItem(node);
                 }
 
                 if (node.IsVisible)
@@ -1231,6 +1261,9 @@ internal sealed partial class MainForm : Form
                     item = new ToolStripMenuItem("Rename (F2)");
                     item.Click += delegate { nodeTextBoxText.BeginEdit(); };
                     treeContextMenu.Items.Add(item);
+
+                    if (hardwareNode.HasCustomName)
+                        AddRevertNameMenuItem(hardwareNode);
                 }
 
                 bool hardwareVisible = hardwareNode.IsVisible;
@@ -1242,6 +1275,18 @@ internal sealed partial class MainForm : Form
                 break;
             }
         }
+    }
+
+    private void AddRevertNameMenuItem(Node node)
+    {
+        var item = new ToolStripMenuItem("Revert to Default");
+        item.Click += delegate
+        {
+            node.Text = string.Empty;
+            _sensorColumnContentChanged = true;
+            treeView.Invalidate();
+        };
+        treeContextMenu.Items.Add(item);
     }
 
     private void SaveReportMenuItem_Click(object sender, EventArgs e)
@@ -1371,7 +1416,7 @@ internal sealed partial class MainForm : Form
     {
         _selectionDragging &= (e.Button & (MouseButtons.Left | MouseButtons.Right)) > 0;
         if (_selectionDragging)
-            treeView.SelectedNode = treeView.GetNodeAt(e.Location);
+            treeView.SelectedNode = treeView.GetNodeAt(e.Location) ?? treeView.SelectedNode;
     }
 
     private void TreeView_MouseDown(object sender, MouseEventArgs e)
@@ -1386,33 +1431,71 @@ internal sealed partial class MainForm : Form
 
     private void TreeView_SizeChanged(object sender, EventArgs e)
     {
-        int newWidth = treeView.Width;
-        for (int i = 1; i < treeView.Columns.Count; i++)
-        {
-            if (treeView.Columns[i].IsVisible)
-                newWidth -= treeView.Columns[i].Width;
-        }
-        treeView.Columns[0].Width = newWidth;
+        UpdateSensorColumnWidth();
     }
 
-    private void TreeView_ColumnWidthChanged(TreeColumn column)
+    // Keeps the columns as wide as the window: the next visible column takes or gives the difference.
+    private void FillWithNextColumn(TreeColumn column)
     {
-        int index = treeView.Columns.IndexOf(column);
-        int columnsWidth = 0;
-        foreach (TreeColumn treeColumn in treeView.Columns)
+        if (_fitColumns.Value)
+            return;
+
+        TreeColumn nextColumn = treeView.Columns.Skip(treeView.Columns.IndexOf(column) + 1).FirstOrDefault(c => c.IsVisible);
+        if (nextColumn == null)
+            return;
+
+        int diff = treeView.Width - treeView.Columns.Where(c => c.IsVisible).Sum(c => c.Width);
+        nextColumn.Width = Math.Max(20, nextColumn.Width + diff);
+    }
+
+    private void TreeView_ColumnWidthChanged(object sender, TreeColumnEventArgs e)
+    {
+        if (!_fitColumns.Value)
+            return;
+
+        // A width other than the one set by UpdateSensorColumnWidth comes from the user: dragging the divider keeps it,
+        // a double click on the divider sets the content width and returns to the automatic one.
+        if (e.Column == sensor && sensor.Width != _sensorColumnWidth)
         {
-            if (treeColumn.IsVisible)
-                columnsWidth += treeColumn.Width;
+            _customSensorColumnWidth = sensor.Width == _sensorColumnContentWidth ? 0 : Math.Max(20, sensor.Width);
+            if (_customSensorColumnWidth > 0)
+                _settings.SetValue(CustomSensorColumnWidthSetting, _customSensorColumnWidth);
+            else
+                _settings.Remove(CustomSensorColumnWidthSetting);
         }
 
-        int nextColumnIndex = index + 1;
-        while (nextColumnIndex < treeView.Columns.Count && treeView.Columns[nextColumnIndex].IsVisible == false)
-            nextColumnIndex++;
+        UpdateSensorColumnWidth();
+    }
 
-        if (nextColumnIndex < treeView.Columns.Count) {
-            int diff = treeView.Width - columnsWidth;
-            treeView.Columns[nextColumnIndex].Width = Math.Max(20, treeView.Columns[nextColumnIndex].Width + diff);
+    private void FitSensorColumn()
+    {
+        if (_fitColumns.Value)
+        {
+            _sensorColumnContentChanged = false;
+            _sensorColumnContentWidth = treeView.GetColumnContentWidth(sensor);
         }
+
+        UpdateSensorColumnWidth();
+    }
+
+    private void UpdateSensorColumnWidth()
+    {
+        int available = treeView.Width - treeView.Columns.Skip(1).Where(c => c.IsVisible).Sum(c => c.Width);
+
+        // The size changes for the first time in InitializeComponent, before the option is created.
+        if (_fitColumns is not { Value: true })
+        {
+            sensor.Width = available;
+            return;
+        }
+
+        int width = _customSensorColumnWidth > 0 ? _customSensorColumnWidth : _sensorColumnContentWidth;
+        if (width == 0)
+            return;
+
+        // The free space is left after the last column. The sensor column shrinks when the window is too narrow for all columns.
+        _sensorColumnWidth = Math.Max(20, Math.Min(width, available));
+        sensor.Width = _sensorColumnWidth;
     }
 
     private void ServerInterfacePortMenuItem_Click(object sender, EventArgs e)
